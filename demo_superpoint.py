@@ -153,7 +153,7 @@ class SuperPointFrontend(object):
     #                            map_location=lambda storage, loc: storage))
     # self.net.eval()
 
-    self.net = torch.load('SuperPointNet.pt')
+    self.net = torch.jit.load('SuperPointNet.pt')
     self.net.to('cuda' if self.cuda else 'cpu')
     self.net.eval()
 
