@@ -10,12 +10,10 @@ import os
 import time
 
 
-topic_colour = "/camera/rgb/image_rect_color/compressed"
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('bag_path', type=str)
+    parser.add_argument('-t', '--topic', type=str, default="/camera/rgb/image_rect_color/compressed")
     parser.add_argument('--components', type=str,
         help="path to PCA component matrix (n_components, n_features) for projecting features to 3D RGB space")
     parser.add_argument('--decimate', type=int,
@@ -29,6 +27,8 @@ if __name__ == "__main__":
 
     if args.export is not None and not os.path.isdir(args.export):
         os.makedirs(args.export)
+
+    topic_colour = args.topic
 
     bag = rosbag.Bag(args.bag_path, 'r')
 
