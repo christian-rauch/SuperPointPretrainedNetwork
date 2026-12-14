@@ -89,6 +89,9 @@ You should see the following output from the NYU sequence snippet:
 * Use `--show_extra` to show more computer vision outputs.
 * Press the `q` key to quit.
 
+## ONNX
+To export the network to ONNX and run the demo on other backends (ONNX Runtime on the CPU, or on Intel, Nvidia and AMD GPUs), see [ONNX.md](ONNX.md).
+
 
 ## BibTeX Citation
 ```txt
