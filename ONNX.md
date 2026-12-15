@@ -4,7 +4,7 @@ These scripts export SuperPoint to ONNX and run it with several inference backen
 
 | File | Purpose |
 |---|---|
-| `onnx_export.py` | Exports `superpoint_v1.pth` to `SuperPoint.onnx`. Batch size, height and width are dynamic; height and width must be multiples of 8. |
+| `onnx_export.py` | Exports `superpoint_v1.pth` to `SuperPoint.onnx`. Batch size, height and width are dynamic; height and width must be multiples of 8. With `--postprocess`, it exports `SuperPointPost.onnx` instead, which also contains the post-processing (see [Post-processing in the graph](#post-processing-in-the-graph)). |
 | `demo_superpoint_onnx.py` | The demo from `demo_superpoint.py` with the ONNX model. It takes the same input options, including webcam, video and image folder, and shows the same visualisation. |
 | `compare_backends.py` | Runs every installed backend on the bundled assets. It reports keypoint differences from the PyTorch baseline and the inference time. |
 
@@ -21,6 +21,12 @@ pip install torch opencv-python onnx onnxscript onnxruntime
 ```
 
 `onnx_export.py --verify` also compares the exported model with PyTorch in ONNX Runtime.
+
+With the post-processing in the model, which is faster on GPUs:
+
+```sh
+./onnx_export.py --postprocess                     # writes SuperPointPost.onnx
+```
 
 ## Backends
 
@@ -167,6 +173,38 @@ The packages `onnxruntime-ep-migraphx` and `migraphx-libs` on PyPI are only plac
 Without Docker, the older `onnxruntime-migraphx` package (which replaces `onnxruntime`) needs a system ROCm 7 with MIGraphX: `libamdhip64.so.7` and `libmigraphx_c.so.3`. Ubuntu 26.04 packages the HIP runtime (`libamdhip64-7`) but not MIGraphX, so on Ubuntu 26.04 use the Docker image. See the [MIGraphX requirements](https://onnxruntime.ai/docs/execution-providers/MIGraphX-ExecutionProvider.html) for the matching versions.
 
 The older ROCm backend (`ROCMExecutionProvider`, package `onnxruntime-rocm`) was removed in ONNX Runtime 1.23, and AMD recommends MIGraphX instead. These scripts therefore don't support it.
+
+## Post-processing in the graph
+
+`SuperPoint.onnx` only contains the network. The demo copies its outputs, the 65-channel keypoint scores and the 256-channel descriptor map, to the CPU and post-processes them there with NumPy and PyTorch: softmax, non-maximum suppression (NMS), border removal and descriptor sampling. On a fast GPU, this takes as long as the network or longer.
+
+`./onnx_export.py --postprocess` writes `SuperPointPost.onnx`, which also contains the post-processing, so it runs on the same device as the network. The model returns, for each image, a fixed number of keypoints sorted by score:
+
+| Output | Shape | Content |
+|---|---|---|
+| `keypoints` | N x K x 2 | x and y in pixels |
+| `scores` | N x K | confidence, sorted in descending order; 0 for suppressed points |
+| `descriptors` | N x 256 x K | descriptors of unit length |
+
+The confidence threshold is not part of the model: keep the keypoints with a score of at least the threshold, as `SuperPointFrontendGraph.run` does, so the threshold can still be changed at run time. These settings are fixed in the model by `onnx_export.py`, and stored in its metadata:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--nms_dist` | 4 | NMS distance |
+| `--border_remove` | 4 | border without keypoints, in pixels |
+| `--max_keypoints` | 2048 | K, the number of keypoints the model returns; for fewer keypoints, the rest have a score of 0 |
+
+If all K keypoints are above the threshold, there may be more: export the model with a larger `--max_keypoints`.
+
+The PyTorch demo runs the same post-processing with `./demo_superpoint.py --graph_postprocessing` (on the GPU with `--cuda`); without the option, it uses the original post-processing on the CPU. In code, it is `SuperPointFrontendGraph(weights_path, nms_dist, conf_thresh, nn_thresh, cuda, max_keypoints=2048)` instead of `SuperPointFrontend(weights_path, nms_dist, conf_thresh, nn_thresh, cuda)`; both have the same `run(img)`.
+
+The post-processing in the model differs from the original in two ways:
+
+- **NMS**: the original greedily keeps the strongest point and suppresses its neighbours, one point after the other. This cannot run in parallel. The model uses max-pooling instead, as SuperGlue does: it keeps the points that are the maximum within the NMS distance, then twice adds the maxima among the points not yet suppressed. This gives the same keypoints as the original on the bundled assets. Points with exactly equal scores within the NMS distance are all kept, where the original keeps one.
+- **Descriptor sampling**: the model interpolates the descriptors bilinearly with a `Gather` instead of `grid_sample`, because not all execution providers support `GridSample`. The descriptors differ from the original by about 1e-6.
+
+The model selects the keypoints with a top-k per 8x8 cell first, then a top-k over the image, because MIGraphX cannot compile a top-k over the whole image and OpenVINO is slow with it on Intel GPUs.
+
 
 ## Comparing the backends
 

@@ -284,11 +284,17 @@ class SuperPointFrontend(object):
     return pts, desc, heatmap
 
 
+# Output names of SuperPointFrontendGraph.forward and its ONNX export
+# (onnx_export.py --postprocess); the ONNX demo recognises such a model by them.
+POST_OUTPUT_NAMES = ['keypoints', 'scores', 'descriptors']
+
+
 class SuperPointFrontendGraph(torch.nn.Module):
   """ Alternative to SuperPointFrontend: the post-processing runs as tensor
   operations on the network's device, so that the network and the
-  post-processing form one graph, which runs on the GPU. run() has the
-  interface of SuperPointFrontend.run.
+  post-processing form one graph, which runs on the GPU and is exported to
+  ONNX (onnx_export.py --postprocess). run() has the interface of
+  SuperPointFrontend.run.
 
   forward() runs the network and these steps of SuperPointFrontend.run:
     softmax and depth-to-space   as in SuperPointFrontend.run
@@ -300,9 +306,10 @@ class SuperPointFrontendGraph(torch.nn.Module):
                                  SuperPointFrontend.run, then L2-normalised
   run() then applies the confidence threshold, which can change at run time.
 
-  The operations are chosen to run fast on GPUs: separable max-pooling, a
-  top-k per 8x8 cell before the top-k over the image, and one gather for the
-  descriptors.
+  The operations are chosen to run fast on GPUs, also with the GPU execution
+  providers of ONNX Runtime: separable max-pooling, a top-k per 8x8 cell
+  before the top-k over the image, and one gather for the descriptors
+  (GridSample is not supported by all of them).
   """
   def __init__(self, weights_path, nms_dist, conf_thresh, nn_thresh,
                cuda=False, max_keypoints=2048):
@@ -318,7 +325,7 @@ class SuperPointFrontendGraph(torch.nn.Module):
     self.per_cell = int(np.ceil(self.cell / (nms_dist + 1.))) ** 2
     self.warned_max_keypoints = False
     # Load the network in inference mode. Without weights_path, there is no
-    # network: a subclass then provides infer(), e.g. with another backend.
+    # network: a subclass then provides infer(), e.g. with an ONNX model.
     self.net = None
     if weights_path is not None:
       self.net = SuperPointNet()
