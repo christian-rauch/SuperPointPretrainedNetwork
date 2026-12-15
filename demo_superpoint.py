@@ -284,6 +284,193 @@ class SuperPointFrontend(object):
     return pts, desc, heatmap
 
 
+class SuperPointFrontendGraph(torch.nn.Module):
+  """ Alternative to SuperPointFrontend: the post-processing runs as tensor
+  operations on the network's device, so that the network and the
+  post-processing form one graph, which runs on the GPU. run() has the
+  interface of SuperPointFrontend.run.
+
+  forward() runs the network and these steps of SuperPointFrontend.run:
+    softmax and depth-to-space   as in SuperPointFrontend.run
+    non-maximum suppression      max-pooling instead of the greedy
+                                 SuperPointFrontend.nms_fast (see simple_nms)
+    border removal               as in SuperPointFrontend.run
+    keypoint selection           the max_keypoints highest scores (top-k)
+    descriptor sampling          bilinear, as the grid_sample in
+                                 SuperPointFrontend.run, then L2-normalised
+  run() then applies the confidence threshold, which can change at run time.
+
+  The operations are chosen to run fast on GPUs: separable max-pooling, a
+  top-k per 8x8 cell before the top-k over the image, and one gather for the
+  descriptors.
+  """
+  def __init__(self, weights_path, nms_dist, conf_thresh, nn_thresh,
+               cuda=False, max_keypoints=2048):
+    super(SuperPointFrontendGraph, self).__init__()
+    self.name = 'SuperPoint'
+    self.nms_dist = nms_dist
+    self.conf_thresh = conf_thresh
+    self.nn_thresh = nn_thresh # L2 descriptor distance for good match.
+    self.cell = 8 # Size of each output cell. Keep this fixed.
+    self.border_remove = 4 # Remove points this close to the border.
+    self.max_keypoints = max_keypoints
+    # Points kept by the NMS are more than nms_dist apart.
+    self.per_cell = int(np.ceil(self.cell / (nms_dist + 1.))) ** 2
+    self.warned_max_keypoints = False
+    # Load the network in inference mode. Without weights_path, there is no
+    # network: a subclass then provides infer(), e.g. with another backend.
+    self.net = None
+    if weights_path is not None:
+      self.net = SuperPointNet()
+      self.net.load_state_dict(torch.load(weights_path,
+                               map_location=lambda storage, loc: storage))
+      if cuda:
+        self.net = self.net.cuda()
+    self.eval()
+
+  @staticmethod
+  def max_pool(x, radius):
+    """ Maximum within radius (infinity norm), as two separable max-poolings. """
+    k = 2 * radius + 1
+    x = torch.nn.functional.max_pool2d(x, (1, k), stride=1, padding=(0, radius))
+    return torch.nn.functional.max_pool2d(x, (k, 1), stride=1, padding=(radius, 0))
+
+  def simple_nms(self, scores, iterations=2):
+    """ Non-maximum suppression with max-pooling, as in SuperGlue.
+
+    Keeps the points that are the maximum within nms_dist (infinity norm).
+    Each iteration then adds the maxima among the points that are not within
+    nms_dist of a kept point, which approximates the greedy NMS of
+    SuperPointFrontend.nms_fast. Points with equal scores are all kept.
+    """
+    zeros = torch.zeros_like(scores)
+    max_mask = scores == self.max_pool(scores, self.nms_dist)
+    for _ in range(iterations):
+      supp_mask = self.max_pool(max_mask.float(), self.nms_dist) > 0
+      supp_scores = torch.where(supp_mask, zeros, scores)
+      new_max_mask = supp_scores == self.max_pool(supp_scores, self.nms_dist)
+      max_mask = max_mask | (new_max_mask & ~supp_mask)
+    return torch.where(max_mask, scores, zeros)
+
+  def top_keypoints(self, scores):
+    """ The max_keypoints highest of the N x 1 x H x W scores, as N x K
+    scores and x, y.
+
+    Takes the per_cell highest scores of each cell first: a top-k over the
+    whole image is slow on some GPUs. After the NMS, a cell has no more
+    points than that (unless points have equal scores), so the result is the
+    same.
+    """
+    N, _, H, W = scores.shape
+    k, per_cell, cell = self.max_keypoints, self.per_cell, self.cell
+    Hc, Wc = H // cell, W // cell
+    cells = scores.reshape(N, Hc, cell, Wc, cell).permute(0, 1, 3, 2, 4)
+    cells = cells.reshape(N, Hc * Wc, cell * cell)
+    cell_scores, i = torch.topk(cells, per_cell, dim=2) # N x Hc*Wc x per_cell
+    c = torch.arange(Hc * Wc, device=scores.device).view(1, -1, 1)
+    cy = torch.div(c, Wc, rounding_mode='floor')
+    y = cy * cell + torch.div(i, cell, rounding_mode='floor')
+    x = (c - cy * Wc) * cell + i % cell
+    # Pad with k zero scores, so that there are at least k candidates.
+    pad = torch.nn.functional.pad
+    cell_scores = pad(cell_scores.reshape(N, -1), (0, k))
+    y = pad(y.reshape(N, -1), (0, k))
+    x = pad(x.reshape(N, -1), (0, k))
+    scores, j = torch.topk(cell_scores, k, dim=1)
+    return scores, torch.gather(x, 1, j), torch.gather(y, 1, j)
+
+  def sample_descriptors(self, coarse_desc, x, y):
+    """ Bilinear interpolation of the N x D x Hc x Wc descriptor map at pixel
+    positions x, y (N x K, float), with zeros outside the map, as
+    grid_sample(align_corners=False) with the coordinates of
+    SuperPointFrontend.run. Returns N x D x K.
+
+    Uses one gather over the flattened descriptor map for all neighbours and
+    images, instead of grid_sample.
+    """
+    N, D, Hc, Wc = coarse_desc.shape
+    K = x.shape[1]
+    cell = self.cell
+    # x / (W / 2) - 1 in grid_sample coordinates is x / cell - 0.5 in the map.
+    fx = (x / cell - 0.5).unsqueeze(1) # N x 1 x K
+    fy = (y / cell - 0.5).unsqueeze(1)
+    x0 = torch.floor(fx)
+    y0 = torch.floor(fy)
+    # The four neighbours: N x 4 x K.
+    xs = torch.cat([x0, x0 + 1, x0, x0 + 1], dim=1)
+    ys = torch.cat([y0, y0, y0 + 1, y0 + 1], dim=1)
+    weight = (1 - (fx - xs).abs()) * (1 - (fy - ys).abs())
+    inside = (xs >= 0) & (xs <= Wc - 1) & (ys >= 0) & (ys <= Hc - 1)
+    weight = torch.where(inside, weight, torch.zeros_like(weight))
+    index = ys.clamp(0, Hc - 1) * Wc + xs.clamp(0, Wc - 1)
+    offset = torch.arange(N, device=x.device, dtype=x.dtype) * (Hc * Wc)
+    index = index + offset.view(N, 1, 1)
+    # D x N*Hc*Wc, so that one Gather over the last axis samples all images.
+    flat = coarse_desc.reshape(N, D, Hc * Wc).transpose(0, 1)
+    flat = flat.reshape(D, N * Hc * Wc)
+    values = flat[:, index.reshape(-1).long()].reshape(D, N, 4, K)
+    return (values * weight.unsqueeze(0)).sum(2).transpose(0, 1)
+
+  def forward(self, x):
+    """ Network and post-processing.
+    Input
+      x: Image pytorch tensor shaped N x 1 x H x W.
+    Output
+      keypoints: N x K x 2 tensor with (x, y) in pixels.
+      scores: N x K tensor, sorted in descending order; 0 for suppressed points.
+      desc: N x 256 x K tensor of unit normalized descriptors.
+    """
+    semi, coarse_desc = self.net(x)
+    # Softmax over the 65 channels, as SuperPointFrontend.run (with its epsilon).
+    dense = torch.exp(semi)
+    dense = dense / (torch.sum(dense, dim=1, keepdim=True) + .00001)
+    # Remove the dustbin and reshape to the full-resolution heatmap.
+    heatmap = torch.nn.functional.pixel_shuffle(dense[:, :-1], self.cell)
+    scores = self.simple_nms(heatmap)
+    b = self.border_remove
+    if b > 0: # After the NMS: points at the border may suppress others.
+      scores = torch.nn.functional.pad(scores[:, :, b:-b, b:-b], (b, b, b, b))
+    scores, x, y = self.top_keypoints(scores)
+    x = x.to(heatmap.dtype)
+    y = y.to(heatmap.dtype)
+    desc = self.sample_descriptors(coarse_desc, x, y)
+    desc = desc / torch.linalg.vector_norm(desc, dim=1, keepdim=True)
+    return torch.stack([x, y], dim=2), scores, desc
+
+  def infer(self, x):
+    """ forward() on the network's device, for a CPU tensor; returns CPU
+    tensors. Subclasses can run another backend here. """
+    device = next(self.net.parameters()).device
+    return tuple(o.cpu() for o in self(x.to(device)))
+
+  def run(self, img):
+    """ Process a numpy image to extract points and descriptors.
+    Input
+      img - HxW numpy float32 input image in range [0,1].
+    Output
+      corners - 3xN numpy array with corners [x_i, y_i, confidence_i]^T.
+      desc - 256xN numpy array of corresponding unit normalized descriptors.
+      heatmap - None (not computed outside the graph).
+      """
+    assert img.ndim == 2, 'Image must be grayscale.'
+    assert img.dtype == np.float32, 'Image must be float32.'
+    H, W = img.shape[0], img.shape[1]
+    inp = torch.from_numpy(img.copy()).view(1, 1, H, W)
+    with torch.no_grad():
+      keypoints, scores, desc = (o.numpy() for o in self.infer(inp))
+    keypoints, scores, desc = keypoints[0], scores[0], desc[0]
+    # Confidence threshold: the scores are sorted, so keep the first n.
+    n = int(np.count_nonzero(scores >= self.conf_thresh))
+    if n == len(scores) and not self.warned_max_keypoints:
+      print('Warning: all %d keypoints are above the confidence threshold, '
+            'there may be more; increase max_keypoints' % n)
+      self.warned_max_keypoints = True
+    pts = np.zeros((3, n))
+    pts[:2, :] = keypoints[:n].T
+    pts[2, :] = scores[:n]
+    return pts, desc[:, :n], None
+
+
 class PointTracker(object):
   """ Class to manage a fixed memory of points and descriptors that enables
   sparse optical flow point tracking.
@@ -610,6 +797,13 @@ if __name__ == '__main__':
       help='OpenCV waitkey time in ms (default: 1).')
   parser.add_argument('--cuda', action='store_true',
       help='Use cuda GPU to speed up network processing speed (default: False)')
+  parser.add_argument('--graph_postprocessing', action='store_true',
+      help='Use SuperPointFrontendGraph, which runs the post-processing (NMS, '
+           'keypoint selection, descriptor sampling) as part of the network, '
+           'on the GPU with --cuda. Does not show the heatmap (default: False).')
+  parser.add_argument('--max_keypoints', type=int, default=2048,
+      help='With --graph_postprocessing: maximum number of keypoints '
+           '(default: 2048).')
   parser.add_argument('--no_display', action='store_true',
       help='Do not display images to screen. Useful if running remotely (default: False).')
   parser.add_argument('--write', action='store_true',
@@ -624,11 +818,19 @@ if __name__ == '__main__':
 
   print('==> Loading pre-trained network.')
   # This class runs the SuperPoint network and processes its outputs.
-  fe = SuperPointFrontend(weights_path=opt.weights_path,
-                          nms_dist=opt.nms_dist,
-                          conf_thresh=opt.conf_thresh,
-                          nn_thresh=opt.nn_thresh,
-                          cuda=opt.cuda)
+  if opt.graph_postprocessing:
+    fe = SuperPointFrontendGraph(weights_path=opt.weights_path,
+                                 nms_dist=opt.nms_dist,
+                                 conf_thresh=opt.conf_thresh,
+                                 nn_thresh=opt.nn_thresh,
+                                 cuda=opt.cuda,
+                                 max_keypoints=opt.max_keypoints)
+  else:
+    fe = SuperPointFrontend(weights_path=opt.weights_path,
+                            nms_dist=opt.nms_dist,
+                            conf_thresh=opt.conf_thresh,
+                            nn_thresh=opt.nn_thresh,
+                            cuda=opt.cuda)
   print('==> Successfully loaded pre-trained network.')
 
   # This class helps merge consecutive point matches into tracks.

@@ -87,6 +87,7 @@ You should see the following output from the NYU sequence snippet:
 * Use `--conf_thresh` to change the point confidence threshold (default: 0.015).
 * Use `--nn_thresh` to change the descriptor matching distance threshold (default: 0.7).
 * Use `--show_extra` to show more computer vision outputs.
+* Use `--graph_postprocessing` to run the post-processing (NMS, keypoint selection, descriptor sampling) in the network, on the GPU with `--cuda`. It approximates the original NMS with max-pooling and returns at most `--max_keypoints` keypoints (default: 2048).
 * Press the `q` key to quit.
 
 ## ONNX
