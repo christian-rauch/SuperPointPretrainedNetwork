@@ -6,6 +6,11 @@ backends. The image loading, point post-processing (softmax, NMS, descriptor
 sampling) and tracking are the original classes from demo_superpoint.py, so
 only the network inference differs from the PyTorch demo.
 
+SuperPointPost.onnx (onnx_export.py --postprocess) also contains the
+post-processing, which then runs on the backend's device as well; it is the
+export of SuperPointFrontendGraph in demo_superpoint.py, which then replaces
+SuperPointFrontend. The demo recognises such a model by its outputs.
+
 Backends (see ONNX.md for how to install each one):
   torch             baseline: original PyTorch network with superpoint_v1.pth
   torch-compile     the original network compiled with torch.compile
@@ -30,7 +35,8 @@ import cv2
 import numpy as np
 import torch
 
-from demo_superpoint import PointTracker, SuperPointFrontend, VideoStreamer, myjet
+from demo_superpoint import (POST_OUTPUT_NAMES, PointTracker, SuperPointFrontend,
+                             SuperPointFrontendGraph, SuperPointNet, VideoStreamer, myjet)
 
 
 class BackendUnavailable(RuntimeError):
@@ -38,17 +44,49 @@ class BackendUnavailable(RuntimeError):
 
 
 class OnnxRuntimeNet:
-    """Runs an ONNX Runtime session behind the interface of SuperPointNet."""
+    """Runs an ONNX Runtime session behind the interface of SuperPointNet:
+    takes and returns CPU tensors.
 
-    def __init__(self, session):
+    With io_binding, ONNX Runtime writes the outputs straight into arrays that
+    are allocated once per image size, instead of into new arrays for every
+    image. The returned tensors are then overwritten by the next call.
+    """
+
+    def __init__(self, session, io_binding=True):
         self.session = session
         self.providers = session.get_providers()
+        self.output_names = [o.name for o in session.get_outputs()]
+        self.metadata = session.get_modelmeta().custom_metadata_map
+        self.io_binding = io_binding
+        self._binding = None
+        self._bound_shape = None
+        self._outputs = {}  # input shape -> output arrays
 
     def forward(self, x):
-        semi, desc = self.session.run(None, {"image": x.detach().cpu().numpy()})
-        return torch.from_numpy(semi), torch.from_numpy(desc)
+        x = np.ascontiguousarray(x.detach().cpu().numpy())
+        if self.io_binding:
+            outputs = self._run_with_binding(x)
+        else:
+            outputs = self.session.run(None, {"image": x})
+        return tuple(torch.from_numpy(o) for o in outputs)
 
     __call__ = forward
+
+    def _run_with_binding(self, x):
+        from onnxruntime import OrtValue
+        if self._binding is None:
+            self._binding = self.session.io_binding()
+        binding = self._binding
+        if x.shape not in self._outputs:
+            # the output shapes of a new image size, from a normal run
+            self._outputs[x.shape] = [np.empty_like(o) for o in self.session.run(None, {"image": x})]
+        if x.shape != self._bound_shape:
+            for name, array in zip(self.output_names, self._outputs[x.shape]):
+                binding.bind_ortvalue_output(name, OrtValue.ortvalue_from_numpy(array))
+            self._bound_shape = x.shape
+        binding.bind_cpu_input("image", x)
+        self.session.run_with_iobinding(binding)
+        return self._outputs[x.shape]
 
 
 def torch_device():
@@ -79,8 +117,8 @@ class TorchDeviceNet:
             self.net = torch.compile(self.net)
 
     def forward(self, x):
-        semi, desc = self.net(x.to(self.device))
-        return semi.cpu(), desc.cpu()  # also waits for the device to finish
+        # copying to the CPU also waits for the device to finish
+        return tuple(o.cpu() for o in self.net(x.to(self.device)))
 
     __call__ = forward
 
@@ -240,7 +278,11 @@ def onnx2torch_net(onnx_path):
         raise BackendUnavailable("onnx2torch is not installed") from e
     _add_onnx2torch_reduce_l2_v18()
     _full_fp32()
-    return TorchDeviceNet(onnx2torch.convert(onnx_path), torch_device())
+    try:
+        model = onnx2torch.convert(onnx_path)
+    except NotImplementedError as e:  # e.g. for the model with post-processing
+        raise BackendUnavailable(f"onnx2torch cannot convert {onnx_path}: {e}") from e
+    return TorchDeviceNet(model, torch_device())
 
 
 BACKENDS = {
@@ -257,35 +299,89 @@ BACKENDS = {
 }
 
 
-class SuperPointFrontendONNX(SuperPointFrontend):
-    """SuperPointFrontend with the network replaced by an ONNX backend.
+class SuperPointFrontendNet(SuperPointFrontend):
+    """SuperPointFrontend with a given network, which takes and returns CPU tensors.
 
     Pre- and post-processing are inherited unchanged from SuperPointFrontend.
     """
 
-    def __init__(self, onnx_path, backend, nms_dist, conf_thresh, nn_thresh):
+    def __init__(self, net, nms_dist, conf_thresh, nn_thresh):
         # Same settings as SuperPointFrontend.__init__, which is not called
         # because it loads the PyTorch weights.
         self.name = 'SuperPoint'
-        self.cuda = False  # the backends take and return CPU tensors
+        self.cuda = False  # the networks take and return CPU tensors
         self.nms_dist = nms_dist
         self.conf_thresh = conf_thresh
         self.nn_thresh = nn_thresh
         self.cell = 8
         self.border_remove = 4
-        if not os.path.exists(onnx_path):
-            raise FileNotFoundError(f"{onnx_path} not found, create it with ./onnx_export.py")
-        self.backend = backend
-        self.net = BACKENDS[backend](onnx_path)
+        self.net = net
 
     def run(self, img):
         with torch.no_grad():
             return super().run(img)
 
 
+class SuperPointFrontendGraphNet(SuperPointFrontendGraph):
+    """SuperPointFrontendGraph with a given network that also does the
+    post-processing, such as SuperPointPost.onnx, and takes and returns CPU
+    tensors. run() is inherited and only applies the confidence threshold.
+    The number of keypoints is fixed in the network, so it is not needed here.
+    """
+
+    def __init__(self, net, nms_dist, conf_thresh, nn_thresh):
+        super().__init__(None, nms_dist, conf_thresh, nn_thresh)
+        self.max_keypoints = None  # given by the network
+        self.net = net
+
+    def infer(self, x):
+        return self.net(x)
+
+
+def check_graph_settings(metadata, fe):
+    """The NMS distance and border are fixed in a model with post-processing."""
+    for key in ('nms_dist', 'border_remove'):
+        if key in metadata and int(metadata[key]) != getattr(fe, key):
+            raise ValueError(f'the model was exported with {key}={metadata[key]}, not '
+                             f'{getattr(fe, key)}; export it again with '
+                             f'./onnx_export.py --postprocess --{key} {getattr(fe, key)}')
+
+
+def onnx_frontend(onnx_path, backend, nms_dist, conf_thresh, nn_thresh, io_binding=True):
+    """Frontend for an ONNX model on an ONNX backend.
+
+    A model exported with onnx_export.py --postprocess (recognised by its
+    outputs) also does the post-processing: SuperPointFrontendGraphNet.
+    Otherwise SuperPointFrontendNet, with the pre- and post-processing of
+    SuperPointFrontend.
+    """
+    if not os.path.exists(onnx_path):
+        raise FileNotFoundError(f"{onnx_path} not found, create it with ./onnx_export.py")
+    net = BACKENDS[backend](onnx_path)
+    if isinstance(net, OnnxRuntimeNet):
+        net.io_binding = io_binding
+        output_names, metadata = net.output_names, net.metadata
+    else:  # onnx2torch
+        import onnx
+        model = onnx.load(onnx_path)
+        output_names = [o.name for o in model.graph.output]
+        metadata = {p.key: p.value for p in model.metadata_props}
+    if output_names != POST_OUTPUT_NAMES:
+        return SuperPointFrontendNet(net, nms_dist, conf_thresh, nn_thresh)
+    fe = SuperPointFrontendGraphNet(net, nms_dist, conf_thresh, nn_thresh)
+    check_graph_settings(metadata, fe)
+    return fe
+
+
 def make_frontend(backend, onnx_path='SuperPoint.onnx', weights_path='superpoint_v1.pth',
-                  nms_dist=4, conf_thresh=0.015, nn_thresh=0.7):
-    """Frontend for any backend, including the PyTorch baseline "torch"."""
+                  nms_dist=4, conf_thresh=0.015, nn_thresh=0.7,
+                  graph_postprocessing=False, max_keypoints=2048, io_binding=True):
+    """Frontend for any backend, including the PyTorch baseline "torch".
+
+    With graph_postprocessing, the PyTorch backends run SuperPointFrontendGraph;
+    the ONNX backends do the post-processing in the graph if onnx_path is a
+    model exported with it (onnx_export.py --postprocess).
+    """
     if backend in ('torch', 'torch-compile'):
         device = torch_device()
         if backend == 'torch-compile':
@@ -294,11 +390,19 @@ def make_frontend(backend, onnx_path='SuperPoint.onnx', weights_path='superpoint
                 raise BackendUnavailable("torch.compile is not supported by this Python")
             if device.type != 'cpu' and not has_triton():
                 raise BackendUnavailable(f"torch.compile on {device.type} needs Triton")
-        fe = SuperPointFrontend(weights_path, nms_dist, conf_thresh, nn_thresh, cuda=False)
         _full_fp32()
-        fe.net = TorchDeviceNet(fe.net, device, compile=backend == 'torch-compile')
-        return fe
-    return SuperPointFrontendONNX(onnx_path, backend, nms_dist, conf_thresh, nn_thresh)
+        compile = backend == 'torch-compile'
+        if graph_postprocessing:
+            # forward() of SuperPointFrontendGraph is the network with post-processing
+            graph = SuperPointFrontendGraph(weights_path, nms_dist, conf_thresh, nn_thresh,
+                                            max_keypoints=max_keypoints)
+            return SuperPointFrontendGraphNet(TorchDeviceNet(graph, device, compile),
+                                              nms_dist, conf_thresh, nn_thresh)
+        net = SuperPointNet()
+        net.load_state_dict(torch.load(weights_path, map_location='cpu'))
+        return SuperPointFrontendNet(TorchDeviceNet(net, device, compile),
+                                     nms_dist, conf_thresh, nn_thresh)
+    return onnx_frontend(onnx_path, backend, nms_dist, conf_thresh, nn_thresh, io_binding)
 
 
 if __name__ == '__main__':
@@ -308,7 +412,8 @@ if __name__ == '__main__':
     parser.add_argument('input', type=str, default='',
         help='Image directory or movie file or "camera" (for webcam).')
     parser.add_argument('--onnx_path', type=str, default='SuperPoint.onnx',
-        help='Path to the exported ONNX model (default: SuperPoint.onnx).')
+        help='Path to the exported ONNX model (default: SuperPoint.onnx); '
+             'SuperPointPost.onnx includes the post-processing.')
     parser.add_argument('--backend', type=str, default='ort-cpu',
         choices=sorted(BACKENDS),
         help='Inference backend (default: ort-cpu).')
@@ -352,11 +457,11 @@ if __name__ == '__main__':
 
     print('==> Loading ONNX network.')
     # This class runs the SuperPoint network and processes its outputs.
-    fe = SuperPointFrontendONNX(onnx_path=opt.onnx_path,
-                                backend=opt.backend,
-                                nms_dist=opt.nms_dist,
-                                conf_thresh=opt.conf_thresh,
-                                nn_thresh=opt.nn_thresh)
+    fe = onnx_frontend(onnx_path=opt.onnx_path,
+                       backend=opt.backend,
+                       nms_dist=opt.nms_dist,
+                       conf_thresh=opt.conf_thresh,
+                       nn_thresh=opt.nn_thresh)
     print('==> Successfully loaded ONNX network on %s.' % opt.backend)
 
     # This class helps merge consecutive point matches into tracks.

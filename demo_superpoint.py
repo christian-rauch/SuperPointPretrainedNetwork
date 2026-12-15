@@ -475,7 +475,8 @@ class SuperPointFrontendGraph(torch.nn.Module):
     pts = np.zeros((3, n))
     pts[:2, :] = keypoints[:n].T
     pts[2, :] = scores[:n]
-    return pts, desc[:, :n], None
+    # Copy: a backend may reuse its output arrays for the next image.
+    return pts, desc[:, :n].copy(), None
 
 
 class PointTracker(object):

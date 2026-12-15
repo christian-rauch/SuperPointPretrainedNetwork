@@ -8,7 +8,7 @@ These scripts export SuperPoint to ONNX and run it with several inference backen
 | `demo_superpoint_onnx.py` | The demo from `demo_superpoint.py` with the ONNX model. It takes the same input options, including webcam, video and image folder, and shows the same visualisation. |
 | `compare_backends.py` | Runs every installed backend on the bundled assets. It reports keypoint differences from the PyTorch baseline and the inference time. |
 
-`demo_superpoint_onnx.py` reuses the image loading, post-processing (softmax, NMS, descriptor sampling) and tracking of `demo_superpoint.py`. Only the network inference is different, so keep both files together.
+`demo_superpoint_onnx.py` reuses the image loading, post-processing (softmax, NMS, descriptor sampling) and tracking of `demo_superpoint.py`. Only the network inference is different, so keep both files together. With `SuperPointPost.onnx`, the post-processing runs in the model instead.
 
 ## Quick start
 
@@ -26,6 +26,7 @@ With the post-processing in the model, which is faster on GPUs:
 
 ```sh
 ./onnx_export.py --postprocess                     # writes SuperPointPost.onnx
+./demo_superpoint_onnx.py assets/icl_snippet/ --onnx_path SuperPointPost.onnx --backend ort-webgpu
 ```
 
 ## Backends
@@ -186,17 +187,19 @@ The older ROCm backend (`ROCMExecutionProvider`, package `onnxruntime-rocm`) was
 | `scores` | N x K | confidence, sorted in descending order; 0 for suppressed points |
 | `descriptors` | N x 256 x K | descriptors of unit length |
 
-The confidence threshold is not part of the model: keep the keypoints with a score of at least the threshold, as `SuperPointFrontendGraph.run` does, so the threshold can still be changed at run time. These settings are fixed in the model by `onnx_export.py`, and stored in its metadata:
+The demo keeps the keypoints with a score of at least `--conf_thresh`, so the threshold can still be changed at run time. These settings are fixed in the model by `onnx_export.py`:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--nms_dist` | 4 | NMS distance |
+| `--nms_dist` | 4 | NMS distance; the demo stops if its `--nms_dist` differs |
 | `--border_remove` | 4 | border without keypoints, in pixels |
 | `--max_keypoints` | 2048 | K, the number of keypoints the model returns; for fewer keypoints, the rest have a score of 0 |
 
-If all K keypoints are above the threshold, there may be more: export the model with a larger `--max_keypoints`.
+If all K keypoints are above the threshold, the demo prints a warning: there may be more, so export the model with a larger `--max_keypoints`.
 
 The PyTorch demo runs the same post-processing with `./demo_superpoint.py --graph_postprocessing` (on the GPU with `--cuda`); without the option, it uses the original post-processing on the CPU. In code, it is `SuperPointFrontendGraph(weights_path, nms_dist, conf_thresh, nn_thresh, cuda, max_keypoints=2048)` instead of `SuperPointFrontend(weights_path, nms_dist, conf_thresh, nn_thresh, cuda)`; both have the same `run(img)`.
+
+The ONNX demo recognises `SuperPointPost.onnx` by its outputs, so select it with `--onnx_path`. It does not show the heatmap (`--show_extra`), which the model does not return. `onnx2torch` cannot convert this model.
 
 The post-processing in the model differs from the original in two ways:
 
@@ -205,6 +208,9 @@ The post-processing in the model differs from the original in two ways:
 
 The model selects the keypoints with a top-k per 8x8 cell first, then a top-k over the image, because MIGraphX cannot compile a top-k over the whole image and OpenVINO is slow with it on Intel GPUs.
 
+### IO binding
+
+The ONNX Runtime backends use IO binding: ONNX Runtime writes the outputs directly into arrays that are allocated once per image size, instead of allocating new arrays for every image.
 
 ## Comparing the backends
 
