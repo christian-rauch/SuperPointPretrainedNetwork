@@ -27,6 +27,7 @@ With the post-processing in the model, which is faster on GPUs:
 ```sh
 ./onnx_export.py --postprocess                     # writes SuperPointPost.onnx
 ./demo_superpoint_onnx.py assets/icl_snippet/ --onnx_path SuperPointPost.onnx --backend ort-webgpu
+./compare_backends.py --graph_postprocessing
 ```
 
 ## Backends
@@ -210,22 +211,26 @@ The model selects the keypoints with a top-k per 8x8 cell first, then a top-k ov
 
 ### IO binding
 
-The ONNX Runtime backends use IO binding: ONNX Runtime writes the outputs directly into arrays that are allocated once per image size, instead of allocating new arrays for every image.
+The ONNX Runtime backends use IO binding: ONNX Runtime writes the outputs directly into arrays that are allocated once per image size, instead of allocating new arrays for every image. `compare_backends.py --no_io_binding` turns it off, to measure the difference.
 
 ## Comparing the backends
 
 ```sh
 ./compare_backends.py                          # both assets, all backends
 ./compare_backends.py --backends ort-cpu,ort-openvino-gpu --inputs assets/nyu_snippet.mp4
+./compare_backends.py --graph_postprocessing   # post-processing in the model, see above
 ```
+
+With `--graph_postprocessing`, the PyTorch backends run `SuperPointFrontendGraph` from `demo_superpoint.py` and the ONNX Runtime backends run `SuperPointPost.onnx` (`--post_onnx_path`). Their rows are marked `(graph)`. The baseline `torch` still post-processes on the CPU, so the errors show the difference from the original post-processing.
 
 For each input, at the resolution of the source, the script prints:
 
+- **keypoints**: mean number of keypoints per frame
 - **mean error**: average Euclidean distance in pixels from each keypoint of the PyTorch baseline (`torch`) to the nearest keypoint of the backend, over all frames
 - **load**: time to load the model and create the session, once per backend
 - **warm-up/compile**: time of the first frame the backend processes, which includes compiling the model for the device and image size, as TensorRT, MIGraphX and OpenVINO do. Like load, it is measured once per backend and shown for every input
-- **network**: mean time per frame of the network alone, including copies to and from the GPU
-- **+ post-processing**: mean time per frame of `SuperPointFrontend.run`, which adds NMS and descriptor sampling on the CPU
+- **network**: mean time per frame of the network alone, including copies to and from the GPU; with `--graph_postprocessing`, this includes the post-processing in the model
+- **+ post-processing**: mean time per frame of `SuperPointFrontend.run`, which adds NMS and descriptor sampling on the CPU; with `--graph_postprocessing`, `SuperPointFrontendGraph.run`, which only adds the confidence threshold
 - **speed-up**: relative to the baseline
 
 Each backend processes every frame once, after one warm-up frame per input. The per-frame times exclude loading and the warm-up frame.

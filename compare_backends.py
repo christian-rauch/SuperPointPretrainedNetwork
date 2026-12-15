@@ -9,6 +9,11 @@ are not installed or have no device are skipped.
 
   ./onnx_export.py          # writes SuperPoint.onnx
   ./compare_backends.py     # see --help for options
+
+With --graph_postprocessing, the backends do the post-processing on their
+device: the PyTorch backends with SuperPointFrontendGraph, the ONNX backends with
+SuperPointPost.onnx (./onnx_export.py --postprocess). The baseline still
+post-processes on the CPU, so the errors show the difference to the original.
 """
 import argparse
 import glob
@@ -48,7 +53,7 @@ def load_frames(path):
 
 class TimedNet:
     """Wraps the network of a frontend and records how long each forward pass
-    takes, so that one call of SuperPointFrontend.run gives both the network
+    takes, so that one call of the frontend's run() gives both the network
     time and the time with post-processing."""
 
     def __init__(self, net):
@@ -60,6 +65,8 @@ class TimedNet:
         out = self.net.forward(x)
         self.times.append((time.perf_counter() - start) * 1e3)
         return out
+
+    __call__ = forward
 
 
 def run_timed(fe, frames):
@@ -101,27 +108,44 @@ def main():
     parser.add_argument('--backends', default=','.join(['torch-compile', *BACKENDS]),
                         help='comma separated backends (default: all)')
     parser.add_argument('--onnx_path', default='SuperPoint.onnx')
+    parser.add_argument('--graph_postprocessing', action='store_true',
+                        help='post-process on the device of each backend (see above)')
+    parser.add_argument('--post_onnx_path', default='SuperPointPost.onnx',
+                        help='ONNX model with post-processing for --graph_postprocessing '
+                             '(default: SuperPointPost.onnx)')
+    parser.add_argument('--no_io_binding', action='store_true',
+                        help='run the ONNX Runtime sessions without IO binding')
     args = parser.parse_args()
 
     device = torch_device_name(torch_device())
+    graph = args.graph_postprocessing
+    backends = args.backends.split(',')
+    if graph and 'torch' not in backends:
+        backends.insert(0, 'torch')
+    # the baseline "torch" with the original post-processing on the CPU first
+    runs = [('torch', 'torch', False)] + [
+        (f'{b} (graph)' if graph else b, b, graph) for b in backends if graph or b != 'torch']
     frontends, t_load, t_compile = {}, {}, {}
-    for backend in ['torch', *args.backends.split(',')]:
+    for key, backend, graph_post in runs:
         start = time.perf_counter()
         try:
-            frontends[backend] = make_frontend(backend, args.onnx_path)
-        except BackendUnavailable as e:
-            print(f'skipped {backend}: {e}')
-        t_load[backend] = time.perf_counter() - start
+            frontends[key] = make_frontend(
+                backend, args.post_onnx_path if graph_post else args.onnx_path,
+                graph_postprocessing=graph_post, io_binding=not args.no_io_binding)
+        except (BackendUnavailable, FileNotFoundError) as e:
+            print(f'skipped {key}: {e}')
+        t_load[key] = time.perf_counter() - start
     print(f'torch {torch.__version__} on {device}, '
-          f'{torch.get_num_threads()} CPU threads')
+          f'{torch.get_num_threads()} CPU threads'
+          f'{", ONNX Runtime without IO binding" if args.no_io_binding else ""}')
 
     for path in args.inputs.split(','):
         frames = load_frames(path)
         H, W = frames[0].shape
         print(f'\n{path}: {len(frames)} frames of {H}x{W}, mean time per frame\n')
-        print('| backend | mean error [px] | load [s] | warm-up/compile [s] | network [ms] '
-              '| + post-processing [ms] | speed-up |')
-        print('|---|---:|---:|---:|---:|---:|---:|')
+        print('| backend | keypoints | mean error [px] | load [s] | warm-up/compile [s] '
+              '| network [ms] | + post-processing [ms] | speed-up |')
+        print('|---|---:|---:|---:|---:|---:|---:|---:|')
 
         with torch.no_grad():
             reference = t_ref = None
@@ -141,8 +165,12 @@ def main():
                 errors = np.concatenate([keypoint_errors(ref[0], out[0])
                                          for ref, out in zip(reference, outputs)])
                 t_ref = t_ref or t_run
-                label = f'{backend} [{device}]' if backend in ('torch', 'torch-compile', 'onnx2torch') else backend
-                print(f'| {label} | {errors.mean():.3f} | {t_load[backend]:.2f} '
+                name, _, suffix = backend.partition(' ')
+                if name in ('torch', 'torch-compile', 'onnx2torch'):
+                    name += f' [{device}]'
+                label = f'{name} {suffix}'.strip()
+                keypoints = np.mean([out[0].shape[1] for out in outputs])
+                print(f'| {label} | {keypoints:.1f} | {errors.mean():.3f} | {t_load[backend]:.2f} '
                       f'| {t_compile[backend]:.2f} | {t_net:.1f} | {t_run:.1f} | {t_ref / t_run:.2f}x |')
 
 
